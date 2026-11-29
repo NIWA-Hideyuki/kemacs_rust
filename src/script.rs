@@ -155,7 +155,8 @@ pub fn set_bvar(ed: &mut Editor, name: &str, val: &str) -> bool {
             "undo-limit" => ed.buffer_mut().undo_limit = v,
             "linenumwidth" => ed.line_number_width = v.clamp(1, 8),
             "pagelen" => {
-                ed.screen_rows = v.max(3);
+                // 画面行数が無制限だと次の描画で Vec::with_capacity に巨大な値が渡る。
+                ed.screen_rows = v.clamp(3, 4096);
                 for w in ed.windows.iter_mut() {
                     w.rows = ed.screen_rows.saturating_sub(2).max(1);
                 }
@@ -372,7 +373,9 @@ fn eval_func(ed: &mut Editor, name: &str, a: &[String]) -> String {
             if m == 0 || m == i32::MIN {
                 "ERROR".to_string()
             } else {
-                (ed.seed().abs() % (m.abs() as i64) + 1).to_string()
+                // i64::MIN.abs() はオーバーフローでパニックする。
+                let v = ed.seed().unsigned_abs() % (m.unsigned_abs() as u64) + 1;
+                v.to_string()
             }
         }
         "ind" => eval_token(ed, &s(0)),

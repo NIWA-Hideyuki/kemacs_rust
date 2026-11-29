@@ -301,20 +301,28 @@ impl Buffer {
         b
     }
 
-    pub fn load_encoded(&mut self, bytes: &[u8], code: Code, eol: Eol) {
+    pub fn load_encoded(&mut self, bytes: &[u8], mut code: Code, mut eol: Eol) {
         let mut raw = bytes.to_vec();
         let mut decrypt_failed = false;
         // 強暗号はバイト列そのものを復号してから文字コード変換する
+        let mut strong_decrypted = false;
         if self.crypt == CryptKind::Strong {
             if let Some(pass) = self.password.clone() {
                 if let Some(dec) = strong_decrypt(&raw, &pass) {
                     raw = dec;
+                    strong_decrypted = true;
                 } else {
                     decrypt_failed = true;
                 }
             } else {
                 decrypt_failed = true;
             }
+        }
+        // 暗号文から文字コード / 改行を推定するとほぼ必ず誤判定するため、
+        // 復号に成功した平文から推定し直す。
+        if strong_decrypted {
+            code = Code::detect(&raw);
+            eol = Eol::detect(&raw);
         }
         self.decrypt_failed = decrypt_failed;
         // BINARY モードでは改行変換と文字コード変換をどちらも行わず、
@@ -343,47 +351,55 @@ impl Buffer {
         self.mark = None;
         self.code = code;
         self.eol = eol;
-        self.original_bytes = Some(bytes.to_vec());
-        self.original_utf8 = Some(utf8);
+        // 復号失敗時に暗号文を「元データ」として保存すると、編集後に誤パスワードで
+        // 再暗号化して元ファイルを破壊するため、オリジナル情報は残さない。
+        if decrypt_failed {
+            self.original_bytes = None;
+            self.original_utf8 = None;
+        } else {
+            self.original_bytes = Some(bytes.to_vec());
+            self.original_utf8 = Some(utf8);
+        }
         self.undo.clear();
         self.redo.clear();
         self.flags &= !BFCHG;
     }
 
-    /// 保存時に書き出すバイト列。未編集なら元バイト列をそのまま返す。
+    /// 保存時に書き出すバイト列。暗号化に失敗した場合は空を返す。
+    /// 書き込み側は `try_encoded_text()` を使い、平文の誤書き出しを防ぐこと。
     pub fn encoded_text(&self) -> Vec<u8> {
+        self.try_encoded_text().unwrap_or_default()
+    }
+
+    /// 保存時に書き出すバイト列 (失敗時は Err)。
+    pub fn try_encoded_text(&self) -> Result<Vec<u8>, &'static str> {
+        if self.decrypt_failed {
+            return Err("decryption failed");
+        }
         let cur = self.text();
         if self.original_utf8.as_ref() == Some(&cur) {
             if let Some(orig) = &self.original_bytes {
-                return orig.clone();
+                return Ok(orig.clone());
             }
         }
         // BINARY モードでは from_utf8() / EOL 変換を通さず、内部バイト列を
-        // そのまま書き出す (C 版 KS_BINARY の thru 動作)。
-        if self.mode & MDBINARY != 0 {
-            let mut out = cur;
-            if self.crypt == CryptKind::Classic {
-                if let Some(k) = self.key.clone() {
-                    Cipher::from_key(&k).crypt(&mut out);
-                }
-            }
-            return out;
-        }
-        let mut converted = encoding::from_utf8(&cur, self.code);
+        // そのまま書き出す (C 版 KS_BINARY の thru 動作)。暗号化は行う。
+        let mut out = if self.mode & MDBINARY != 0 {
+            cur
+        } else {
+            self.eol.encode(&encoding::from_utf8(&cur, self.code))
+        };
         if self.crypt == CryptKind::Classic {
             if let Some(k) = self.key.clone() {
-                Cipher::from_key(&k).crypt(&mut converted);
+                Cipher::from_key(&k).crypt(&mut out);
             }
         }
-        let out = self.eol.encode(&converted);
         if self.crypt == CryptKind::Strong {
-            if let Some(pass) = self.password.clone() {
-                if let Some(enc) = strong_encrypt(&out, &pass) {
-                    return enc;
-                }
-            }
+            let pass = self.password.as_ref().ok_or("no encryption password")?;
+            // BINARY でも平文を書き出さないよう、ここで必ず暗号化する。
+            return strong_encrypt(&out, pass).ok_or("encryption failed");
         }
-        out
+        Ok(out)
     }
 
     /// 文字コード / 改行種別を変更する (C 版 $bcode 相当)。
@@ -1157,5 +1173,39 @@ mod tests {
         assert_eq!(b.region_bytes().unwrap(), b"2345");
         b.replace_region(b"XX");
         assert_eq!(b.text(), b"01XX6789");
+    }
+
+    #[test]
+    fn binary_mode_still_encrypts_with_strong_key() {
+        let mut b = Buffer::new("t");
+        b.set_strong_key(b"pw");
+        b.mode |= MDBINARY;
+        b.insert_bytes(b"secret");
+        let out = b.try_encoded_text().unwrap();
+        assert!(out.starts_with(crate::crypt::STRONG_MAGIC));
+        assert!(!out.windows(6).any(|w| w == b"secret"));
+    }
+
+    #[test]
+    fn decrypt_failure_refuses_to_write_ciphertext() {
+        let mut good = Buffer::new("t");
+        good.set_strong_key(b"right");
+        good.insert_bytes(b"secret");
+        let enc = good.try_encoded_text().unwrap();
+        let mut bad = Buffer::new("t");
+        bad.crypt = CryptKind::Strong;
+        bad.password = Some(b"wrong".to_vec());
+        bad.load_encoded(&enc, Code::Utf8, Eol::Lf);
+        assert!(bad.decrypt_failed);
+        assert!(bad.original_bytes.is_none());
+        assert!(bad.try_encoded_text().is_err());
+    }
+
+    #[test]
+    fn strong_key_is_required_for_encryption() {
+        let mut b = Buffer::new("t");
+        b.crypt = CryptKind::Strong;
+        b.insert_bytes(b"secret");
+        assert!(b.try_encoded_text().is_err());
     }
 }

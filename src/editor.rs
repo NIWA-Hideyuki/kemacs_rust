@@ -122,7 +122,7 @@ impl IfFrame {
 /// 起動オプションのうち raw mode に入った後に実行するもの。
 /// プロンプトを含む操作は端末が raw mode でないと衝突するため、
 /// `input::run()` の直前にまとめて実行する。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum StartupAction {
     /// `-s<pattern>`: 起動後にパターンを検索する (プロンプトなし)。
     Search(String),
@@ -132,6 +132,18 @@ pub enum StartupAction {
     CryptKey(String),
     /// `-k` 単体: raw mode に入ってからキーを尋ねる。
     PromptCryptKey,
+}
+
+impl std::fmt::Debug for StartupAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StartupAction::Search(s) => f.debug_tuple("Search").field(s).finish(),
+            StartupAction::PromptSearch => f.write_str("PromptSearch"),
+            // パスフレーズの値は Debug 出力に一切含めない。
+            StartupAction::CryptKey(_) => f.write_str("CryptKey(<redacted>)"),
+            StartupAction::PromptCryptKey => f.write_str("PromptCryptKey"),
+        }
+    }
 }
 
 pub struct Editor {

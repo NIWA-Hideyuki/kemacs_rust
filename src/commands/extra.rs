@@ -27,37 +27,49 @@ fn path_string(p: &std::path::Path) -> String {
 }
 
 fn read_file(ed: &mut Editor, bi: usize, path: &std::path::Path) -> bool {
-    match fs::read(path) {
-        Ok(bytes) => {
-            // 強暗号ファイルは読み込み時にパスワードを尋ねる。
-            if bytes.starts_with(crate::crypt::STRONG_MAGIC) && ed.buffers[bi].password.is_none() {
-                let Some(pw) = ed.prompt_secret("File password: ") else {
-                    return false;
-                };
-                ed.buffers[bi].set_strong_key(pw.as_bytes());
-            }
-            let code = crate::encoding::Code::detect(&bytes);
-            let eol = crate::encoding::Eol::detect(&bytes);
-            let b = &mut ed.buffers[bi];
-            b.load_encoded(&bytes, code, eol);
-            b.fname = Some(path_string(path));
-            b.flags &= !BFINVS;
-            if b.decrypt_failed {
-                b.mode |= crate::buffer::MDVIEW;
-                ed.mlwrite("Decryption failed - buffer opened read-only");
-            }
-            true
-        }
+    let bytes = match crate::system::read_regular_file(path) {
+        Ok(bytes) => bytes,
         Err(e) => {
             ed.mlwrite(format!("{}: {}", path.display(), e));
-            false
+            return false;
         }
+    };
+    // 強暗号ファイルは読み込み時にパスワードを尋ねる。
+    if bytes.starts_with(crate::crypt::STRONG_MAGIC) && ed.buffers[bi].password.is_none() {
+        let Some(pw) = ed.prompt_secret("File password: ") else {
+            return false;
+        };
+        ed.buffers[bi].set_strong_key(pw.as_bytes());
     }
+    let code = crate::encoding::Code::detect(&bytes);
+    let eol = crate::encoding::Eol::detect(&bytes);
+    let b = &mut ed.buffers[bi];
+    b.load_encoded(&bytes, code, eol);
+    b.fname = Some(path_string(path));
+    b.flags &= !BFINVS;
+    if b.decrypt_failed {
+        b.mode |= crate::buffer::MDVIEW;
+        ed.mlwrite("Decryption failed - buffer opened read-only");
+    }
+    true
 }
 
 fn write_file(ed: &mut Editor, bi: usize, path: &std::path::Path) -> bool {
-    let data = ed.buffers[bi].encoded_text();
-    match fs::write(path, data) {
+    let encrypted = ed.buffers[bi].mode & crate::buffer::MDCRYPT != 0;
+    let data = match ed.buffers[bi].try_encoded_text() {
+        Ok(data) => data,
+        Err(e) => {
+            ed.mlwrite(format!("Save refused: {}", e));
+            return false;
+        }
+    };
+    // 暗号化ファイルは 0600 で作成し、シンボリックリンクを辿らない。
+    let result = if encrypted {
+        crate::system::write_private(path, &data, true)
+    } else {
+        fs::write(path, data)
+    };
+    match result {
         Ok(()) => {
             let b = &mut ed.buffers[bi];
             b.fname = Some(path_string(path));
@@ -125,9 +137,9 @@ pub fn resize(ed: &mut Editor, name: &str) -> Status {
         return St::False;
     };
     if name == "newwidth" {
-        ed.screen_cols = v.max(20);
+        ed.screen_cols = v.clamp(20, 4096);
     } else {
-        ed.screen_rows = v.max(3);
+        ed.screen_rows = v.clamp(3, 4096);
         for w in ed.windows.iter_mut() {
             w.rows = ed.screen_rows.saturating_sub(2).max(1);
         }
@@ -175,15 +187,18 @@ pub fn setvar(ed: &mut Editor) -> Status {
     let Some(name) = ed.prompt("Variable to set: ", None) else {
         return St::False;
     };
-    let default = crate::script::get_bvar(ed, name.trim().trim_start_matches(['$', '%']));
+    let var = name.trim().trim_start_matches(['$', '%']);
+    // 環境変数の値をプロンプトの既定値として画面に出すと、トークン等の
+    // 秘密がクリアテキストで表示される。環境変数由来の値は埋め込まない。
+    let default = if std::env::var_os(var).is_some() {
+        None
+    } else {
+        crate::script::get_bvar(ed, var)
+    };
     let Some(v) = ed.prompt("Value: ", default.as_deref()) else {
         return St::False;
     };
-    St::from_ok(crate::script::set_bvar(
-        ed,
-        name.trim().trim_start_matches(['$', '%']),
-        &v,
-    ))
+    St::from_ok(crate::script::set_bvar(ed, var, &v))
 }
 
 pub fn search_cmd(ed: &mut Editor, reverse: bool, _f: bool, n: i32) -> Status {
@@ -589,7 +604,7 @@ pub fn dispatch(ed: &mut Editor, name: &str, f: bool, n: i32) -> Status {
             let Some(p) = prompt_file(ed, "Insert file: ") else {
                 return St::False;
             };
-            match fs::read(&p) {
+            match crate::system::read_regular_file(&p) {
                 Ok(data) => {
                     let code = crate::encoding::Code::detect(&data);
                     let eol = crate::encoding::Eol::detect(&data);

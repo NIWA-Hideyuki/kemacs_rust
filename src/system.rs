@@ -2,13 +2,15 @@
 //! C 版 `main.C_` (ASAVE), `spawn.C_`, `fileio.C_` の一部に相当。
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::buffer::{BFCHG, MDASAVE, MDVIEW};
 use crate::editor::{Editor, Status};
@@ -38,6 +40,10 @@ pub fn autosave_path(fname: &str) -> PathBuf {
 
 /// C 版の ASAVE 相当。変更済みバッファを `#file#` に保存する (BFCHG は残す)。
 pub fn autosave_current(ed: &mut Editor) -> Status {
+    // 制限モードではファイル書き込みを禁止する (-r の下的な抜け道)。
+    if ed.restricted {
+        return Status::False;
+    }
     let bi = ed.buffer_index();
     let (fname, changed, mode) = {
         let b = &ed.buffers[bi];
@@ -49,8 +55,11 @@ pub fn autosave_current(ed: &mut Editor) -> Status {
     let Some(fname) = fname else {
         return Status::False;
     };
-    let data = ed.buffers[bi].encoded_text();
-    match fs::write(autosave_path(&fname), data) {
+    let Ok(data) = ed.buffers[bi].try_encoded_text() else {
+        ed.mlwrite("[Auto-save skipped: encryption failed]");
+        return Status::False;
+    };
+    match autosave_write(&autosave_path(&fname), &data) {
         Ok(()) => {
             ed.mlwrite("[Auto-save]");
             Status::True
@@ -67,6 +76,107 @@ pub fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// 読み込むファイルの上限 (通常の文本文件には十分大きい値)。
+pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// 外部コマンド出力の保持上限。
+const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+/// プレビューが保持する未処理バイト / 行数の上限。
+const MAX_PREVIEW_PENDING: usize = 4 * 1024 * 1024;
+const MAX_PREVIEW_LINES: usize = 100_000;
+
+fn io_error(kind: io::ErrorKind, msg: &str) -> io::Error {
+    io::Error::new(kind, msg.to_string())
+}
+
+/// 通常ファイルだけを上限付きで読む。デバイスや FIFO に対する OOM / 無期限停止を防ぐ。
+pub fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io_error(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(io_error(io::ErrorKind::Other, "file too large"));
+    }
+    let mut f = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
+    f.read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_FILE_BYTES {
+        return Err(io_error(io::ErrorKind::Other, "file too large"));
+    }
+    Ok(buf)
+}
+
+/// 鍵・パスワードを含むファイルを 0600 で作成 / 上書きする。
+/// `nofollow` を付けると既存のシンボリックリンクを辿らない。
+pub fn write_private(path: &Path, data: &[u8], nofollow: bool) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(if nofollow {
+            libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_CLOEXEC
+        });
+    let mut f = opts.open(path)?;
+    // 既存ファイルが 0644 等だった場合も権限を強める。
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(data)
+}
+
+static AUTOSAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 予測可能な `#file#` へ直接書き込むとシンボリックリンク経由で任意ファイルを
+/// 上書きできる。同一ディレクトリに 0600 の一時ファイルを作り rename で置き換える。
+fn autosave_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = AUTOSAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".kemacs-autosave-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// 上限を超えてもパイプを読み続け、保持するバイトだけを制限する (書き込み側の停止を防ぐ)。
+fn read_capped(mut src: impl Read, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut sink = [0u8; 8192];
+    loop {
+        match src.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = max.saturating_sub(out.len());
+                if room > 0 {
+                    out.extend_from_slice(&sink[..n.min(room)]);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn run_capture(cmd: &str, input: Option<&[u8]>) -> std::io::Result<(Vec<u8>, i32)> {
     let mut child = Command::new("sh")
         .arg("-c")
@@ -79,13 +189,22 @@ fn run_capture(cmd: &str, input: Option<&[u8]>) -> std::io::Result<(Vec<u8>, i32
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    // stdout/stderr を並行して読み続ける。入力書き込み中に出力パイプが詰まると
+    // 子が入力を読めなくなりデッドロックする (大きなバッファの filter で発生).
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_thread =
+        thread::spawn(move || stdout.map_or_else(Vec::new, |s| read_capped(s, MAX_CAPTURE_BYTES)));
+    let err_thread =
+        thread::spawn(move || stderr.map_or_else(Vec::new, |s| read_capped(s, MAX_CAPTURE_BYTES)));
     if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(data)?;
+        // -command が早期終了する場合 (例: head) は BrokenPipe を無視する。
+        let _ = stdin.write_all(data);
     }
-    let out = child.wait_with_output()?;
-    let mut bytes = out.stdout;
-    bytes.extend_from_slice(&out.stderr);
-    Ok((bytes, out.status.code().unwrap_or(-1)))
+    let status = child.wait()?;
+    let mut bytes = out_thread.join().unwrap_or_default();
+    bytes.extend_from_slice(&err_thread.join().unwrap_or_default());
+    Ok((bytes, status.code().unwrap_or(-1)))
 }
 
 /// C-X ! : 一行コマンドを実行する。
@@ -185,7 +304,10 @@ pub fn filter(ed: &mut Editor) -> Status {
     }
     // 一時ファイルを使わず、バッファ内容を stdin、結果を stdout として
     // パイプで渡す。予測可能なパスへのシンボリックリンク攻撃を避ける。
-    let data = ed.buffer().encoded_text();
+    let Ok(data) = ed.buffer().try_encoded_text() else {
+        ed.mlwrite("[Filter skipped: encryption failed]");
+        return Status::False;
+    };
     let (code, eol) = (ed.buffer().code, ed.buffer().eol);
     let ok = match run_capture(&cmd, Some(&data)) {
         Ok((out, 0)) => {
@@ -307,7 +429,12 @@ pub fn preview_poll(ed: &mut Editor) {
         let Some(state) = ed.preview.as_mut() else {
             return;
         };
-        state.pending.extend_from_slice(&read_available(state.fd));
+        let mut chunk = read_available(state.fd);
+        // 出力が無限に続いてもメモリを食い潰さない。読み捨ては続ける。
+        if state.pending.len() + chunk.len() > MAX_PREVIEW_PENDING {
+            chunk.clear();
+        }
+        state.pending.extend_from_slice(&chunk);
         while let Some(pos) = state.pending.iter().position(|&c| c == b'\n') {
             let mut line: Vec<u8> = state.pending.drain(..=pos).collect();
             line.pop();
@@ -332,6 +459,12 @@ pub fn preview_poll(ed: &mut Editor) {
     if !lines.is_empty() {
         if let Some(bi) = ed.find_buffer(&name) {
             let base = ed.buffers[bi].lines.len().saturating_sub(1);
+            let room = MAX_PREVIEW_LINES.saturating_sub(ed.buffers[bi].lines.len());
+            if room == 0 {
+                lines.clear();
+            } else {
+                lines.truncate(room);
+            }
             for (offset, line) in lines.into_iter().enumerate() {
                 ed.buffers[bi].lines.insert(base + offset, line);
             }
@@ -514,5 +647,75 @@ mod tests {
         assert!(text.contains("[preview finished]"), "{}", text);
         preview_close(&mut e);
         assert!(e.preview.is_none());
+    }
+
+    #[test]
+    fn autosave_replaces_symlink_instead_of_following_it() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("kemacs_autosave_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim");
+        fs::write(&target, b"do not overwrite").unwrap();
+        let file = dir.join("note.txt");
+        fs::write(&file, b"original").unwrap();
+        let save = dir.join("#note.txt#");
+        symlink(&target, &save).unwrap();
+
+        let mut e = ed();
+        e.buffers[0].fname = Some(file.to_string_lossy().into_owned());
+        e.buffers[0].mode |= MDASAVE;
+        e.buffer_mut().insert_bytes(b"editor content");
+        assert_eq!(autosave_current(&mut e), Status::True);
+
+        assert_eq!(fs::read(&target).unwrap(), b"do not overwrite");
+        assert_eq!(fs::read(&save).unwrap(), b"editor content");
+        assert!(!fs::symlink_metadata(&save)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let mode = fs::metadata(&save).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "autosave must not be group/world readable");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restricted_mode_disables_autosave() {
+        let dir = std::env::temp_dir().join(format!("kemacs_autosave_rest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        fs::write(&file, b"original").unwrap();
+        let mut e = ed();
+        e.restricted = true;
+        e.buffers[0].fname = Some(file.to_string_lossy().into_owned());
+        e.buffers[0].mode |= MDASAVE;
+        e.buffer_mut().insert_bytes(b"editor content");
+        assert_eq!(autosave_current(&mut e), Status::False);
+        assert!(!dir.join("#note.txt#").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_regular_file_rejects_special_files() {
+        // /dev/zero をそのまま読むと無限にメモリを消費する。
+        assert!(read_regular_file(std::path::Path::new("/dev/zero")).is_err());
+        let dir = std::env::temp_dir().join(format!("kemacs_read_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(read_regular_file(&dir).is_err());
+        let f = dir.join("ok.txt");
+        fs::write(&f, b"hello").unwrap();
+        assert_eq!(read_regular_file(&f).unwrap(), b"hello");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn capture_handles_large_stdin_and_stdout() {
+        let input = vec![b'x'; 256 * 1024];
+        // tee は stdin を stdout と stderr の両方へ流す。
+        let (out, code) = run_capture("tee /dev/stderr", Some(&input)).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out.len(), input.len() * 2);
     }
 }

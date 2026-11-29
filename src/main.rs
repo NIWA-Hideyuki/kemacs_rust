@@ -43,7 +43,7 @@ fn run_macro_file(ed: &mut Editor, path: &str) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage("kemacs");
         return;
@@ -119,6 +119,8 @@ fn main() {
                 } else if prefix == "-s" {
                     StartupAction::Search(v)
                 } else {
+                    // コマンドラインの鍵は ps / /proc/<pid>/cmdline から読める。
+                    eprintln!("warning: -k<key> exposes the key to other local users; use -k and type it at the prompt");
                     StartupAction::CryptKey(v)
                 };
                 ed.startup_actions.push(act);
@@ -172,6 +174,10 @@ fn main() {
         files.push(arg.clone());
         i += 1;
     }
+    // 解析後のローカルコピーに鍵文字列を残さない (argv 自体は消去できないため警告も出す)。
+    for a in &mut args {
+        a.clear();
+    }
     for arg in &files {
         let path = std::path::Path::new(arg);
         let name = path
@@ -179,7 +185,7 @@ fn main() {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| arg.clone());
         // 新規ファイルでもファイル名はバッファに設定する (C 版の動作)
-        let data = std::fs::read(path).unwrap_or_default();
+        let data = kemacs::system::read_regular_file(path).unwrap_or_default();
         let (code, eol) = if data.is_empty() {
             forced_code.unwrap_or((ed.default_code, ed.default_eol))
         } else {
@@ -235,6 +241,7 @@ fn main() {
     }
 
     if let Err(e) = input::enable() {
+        let _ = input::disable();
         eprintln!("failed to enable raw mode: {}", e);
         std::process::exit(1);
     }

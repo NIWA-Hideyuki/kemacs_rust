@@ -7,6 +7,43 @@ use crate::editor::{ColorSpec, Editor};
 use std::ffi::c_char;
 use std::os::raw::{c_int, c_long};
 
+/// 端末へそのまま書き出す文字列に含めてはならない文字。
+/// C0/C1 制御文字・DEL に加え、双方向テキスト制御 (視覚的ななりすまし) も含む。
+fn is_unsafe_control(ch: char) -> bool {
+    let c = ch as u32;
+    ch.is_control()
+        || (0x202a..=0x202e).contains(&c)
+        || (0x2066..=0x2069).contains(&c)
+        || c == 0x200e
+        || c == 0x200f
+}
+
+/// 制御文字を可視的な `^X` 表記へ変換する。
+fn control_escape(ch: char) -> String {
+    let c = ch as u32;
+    if c < 0x20 {
+        format!("^{}", (c as u8 + b'@') as char)
+    } else if c == 0x7f {
+        "^?".to_string()
+    } else {
+        format!("^{:02X}", c)
+    }
+}
+
+/// ファイル名・メッセージ・プロンプトなど、端末へ直接 Print する文字列を無害化する。
+/// 生の ESC が残ると OSC 52 によるクリップボード書換や CSI による端末操作が可能になる。
+pub fn sanitize_terminal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if is_unsafe_control(ch) {
+            out.push_str(&control_escape(ch));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[repr(C)]
 struct Tm {
     tm_sec: c_int,
@@ -190,6 +227,15 @@ pub fn render_line(bytes: &[u8], tabsize: usize) -> (String, Vec<usize>) {
                 col += 2;
             } else {
                 let s = String::from_utf8_lossy(&bytes[i..i + clen]).to_string();
+                if let Some(ch) = s.chars().next() {
+                    if is_unsafe_control(ch) {
+                        let e = control_escape(ch);
+                        col += e.chars().count();
+                        out.push_str(&e);
+                        i += clen;
+                        continue;
+                    }
+                }
                 let w = s
                     .chars()
                     .next()
@@ -347,7 +393,7 @@ fn expand_modeline(ed: &Editor) -> String {
             }
             _ => format!("%{}", c),
         };
-        parts.push(MLinePart::Text(text));
+        parts.push(MLinePart::Text(sanitize_terminal(&text)));
         i += 2;
     }
     let fixed: usize = parts
@@ -433,7 +479,7 @@ pub fn frame(ed: &mut Editor) -> Frame {
     let cursor_col = (gutter + *map.get(b.dot.off).unwrap_or(map.last().unwrap_or(&0)))
         .min(cols.saturating_sub(1));
     let modeline = expand_modeline(ed);
-    let message = truncate_width(&ed.message, cols);
+    let message = truncate_width(&sanitize_terminal(&ed.message), cols);
     Frame {
         rows,
         sel: sels,
@@ -737,5 +783,33 @@ mod modeline_tests {
         assert_eq!(&f.rows[0][..12], "    1 abcdef");
         assert_eq!(f.sel[0][..6], [false; 6]);
         assert_eq!(&f.sel[0][6..9], [true, true, false]);
+    }
+
+    #[test]
+    fn sanitize_terminal_escapes_control_sequences() {
+        let evil = "x\x1b]52;c;YQ==\x07y\u{009b}31m\u{202e}z";
+        let safe = sanitize_terminal(evil);
+        assert!(!safe.contains('\x1b'));
+        assert!(!safe.contains('\u{009b}'));
+        assert!(!safe.contains('\u{202e}'));
+        assert!(safe.contains("^[") && safe.contains("^9B") && safe.contains("^202E"));
+    }
+
+    #[test]
+    fn modeline_and_message_cannot_inject_terminal_sequences() {
+        let mut ed = Editor::new(Box::new(ScriptedIo::new()), 24, 80);
+        ed.buffer_mut().fname = Some("a\x1b]52;c;YQ==\x07b".to_string());
+        ed.mlwrite("bad\x1b[2Jmessage");
+        let f = frame(&mut ed);
+        assert!(!f.modeline.contains('\x1b'));
+        assert!(!f.message.contains('\x1b'));
+    }
+
+    #[test]
+    fn render_line_escapes_c1_and_del_with_byte_map() {
+        let (text, map) = render_line(b"a\xc2\x9b\x7fb", 8);
+        assert_eq!(map.len(), 6);
+        assert!(!text.contains('\u{009b}'));
+        assert!(text.contains("^9B") && text.contains("^?"));
     }
 }

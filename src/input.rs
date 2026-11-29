@@ -130,20 +130,24 @@ impl TerminalIo {
         default: Option<&str>,
         esc_accept: bool,
     ) -> Option<String> {
-        let mut buf = String::new();
+        // 入力は UTF-8 バイト列として蓄積し、表示時だけ無害化する。
+        // 1 バイトずつ char に変換すると日本語入力が C1 制御文字化する。
+        let mut buf: Vec<u8> = Vec::new();
         if let Some(d) = default {
-            buf.push_str(d);
+            buf.extend_from_slice(d.as_bytes());
         }
         let mut out = io::stdout();
         let _ = crossterm::execute!(out, Show);
         loop {
+            let shown =
+                display::sanitize_terminal(&format!("{}{}", prompt, String::from_utf8_lossy(&buf)));
             let _ = crossterm::queue!(
                 out,
                 MoveTo(
                     0,
                     terminal::size().map_or(24, |(_, r)| r).saturating_sub(1) as u16
                 ),
-                Print(format!("{}{}", prompt, buf)),
+                Print(shown),
                 Clear(ClearType::UntilNewLine)
             );
             let _ = out.flush();
@@ -155,7 +159,7 @@ impl TerminalIo {
             // ブラケットペーストはそのまま文字列として追加する。
             if k == PASTE_KEY {
                 if let Some(text) = self.pop_paste() {
-                    buf.push_str(&String::from_utf8_lossy(&text));
+                    buf.extend_from_slice(&text);
                 }
                 continue;
             }
@@ -177,18 +181,29 @@ impl TerminalIo {
                 continue;
             }
             if k == ctl(b'H') || k == 8 || k == 127 {
-                buf.pop();
+                pop_utf8_char(&mut buf);
                 continue;
             }
             let c = code(k);
             if c >= 0x20 {
-                if let Some(ch) = char::from_u32(c as u32) {
-                    buf.push(ch);
-                }
+                // code() は u8。生の UTF-8 バイトをそのまま積む。
+                buf.push(c);
             }
         }
-        Some(buf)
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
+}
+
+/// バッファ末尾の UTF-8 文字 1 つを削除する。
+fn pop_utf8_char(buf: &mut Vec<u8>) {
+    if let Ok(s) = std::str::from_utf8(buf) {
+        if let Some(ch) = s.chars().next_back() {
+            let n = ch.len_utf8();
+            buf.truncate(buf.len().saturating_sub(n));
+            return;
+        }
+    }
+    buf.pop();
 }
 
 /// crossterm のキーを C 版のキーコードへ変換する (ebind.H_ の割当てに合わせる)。
@@ -291,15 +306,17 @@ impl EditorIo for TerminalIo {
     /// M-X 用の補完プロンプト。TAB / SPACE で候補を補完し、
     /// 候補が複数残る場合は共通部分だけを埋めて一覧を表示する。
     fn prompt_completion(&mut self, prompt: &str, candidates: &[String]) -> Option<String> {
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut out = io::stdout();
         let _ = crossterm::execute!(out, Show);
         let last_row = terminal::size().map_or(24, |(_, r)| r).saturating_sub(1);
         loop {
+            let shown =
+                display::sanitize_terminal(&format!("{}{}", prompt, String::from_utf8_lossy(&buf)));
             let _ = crossterm::queue!(
                 out,
                 MoveTo(0, last_row as u16),
-                Print(format!("{}{}", prompt, buf)),
+                Print(shown),
                 Clear(ClearType::UntilNewLine)
             );
             let _ = out.flush();
@@ -309,7 +326,7 @@ impl EditorIo for TerminalIo {
             }
             if k == PASTE_KEY {
                 if let Some(text) = self.pop_paste() {
-                    buf.push_str(&String::from_utf8_lossy(&text));
+                    buf.extend_from_slice(&text);
                 }
                 continue;
             }
@@ -320,21 +337,24 @@ impl EditorIo for TerminalIo {
                 break;
             }
             if k == ctl(b'H') || k == 8 || k == 127 {
-                buf.pop();
+                pop_utf8_char(&mut buf);
                 continue;
             }
             if k == ctl(b'I') || k == b' ' as Ckey {
-                let matches: Vec<&String> =
-                    candidates.iter().filter(|c| c.starts_with(&buf)).collect();
+                let typed = String::from_utf8_lossy(&buf).into_owned();
+                let matches: Vec<&String> = candidates
+                    .iter()
+                    .filter(|c| c.starts_with(&typed))
+                    .collect();
                 if !matches.is_empty() {
                     let common = longest_common_prefix(&matches).to_string();
-                    let progressed = common.len() > buf.len();
+                    let progressed = common.len() > typed.len();
                     if progressed {
-                        buf = common.clone();
+                        buf = common.as_bytes().to_vec();
                     }
                     if matches.len() == 1 {
-                        buf = matches[0].clone();
-                    } else if !progressed || common.len() == buf.len() {
+                        buf = matches[0].as_bytes().to_vec();
+                    } else if !progressed || common.len() == typed.len() {
                         // それ以上詰められないなら候補を一行に並べて見せる。
                         let list = matches
                             .iter()
@@ -348,7 +368,7 @@ impl EditorIo for TerminalIo {
                         let _ = crossterm::queue!(
                             out,
                             MoveTo(0, last_row.saturating_sub(1) as u16),
-                            Print(short),
+                            Print(display::sanitize_terminal(&short)),
                             Clear(ClearType::UntilNewLine)
                         );
                     }
@@ -357,16 +377,17 @@ impl EditorIo for TerminalIo {
             }
             let c = code(k);
             if c >= 0x20 {
-                if let Some(ch) = char::from_u32(c as u32) {
-                    buf.push(ch);
-                }
+                buf.push(c);
             }
         }
-        Some(buf)
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
     fn prompt_secret(&mut self, prompt: &str) -> Option<String> {
-        let mut buf = String::new();
+        // パスフレーズは UTF-8 バイト列として保持し、画面には一切表示しない。
+        // プロンプト文字列自体も端末制御文字を含み得るので無害化する。
+        let mut buf: Vec<u8> = Vec::new();
+        let safe_prompt = display::sanitize_terminal(prompt);
         let mut out = io::stdout();
         let _ = crossterm::execute!(out, Show);
         loop {
@@ -376,7 +397,7 @@ impl EditorIo for TerminalIo {
                     0,
                     terminal::size().map_or(24, |(_, r)| r).saturating_sub(1) as u16
                 ),
-                Print(prompt),
+                Print(&safe_prompt),
                 Clear(ClearType::UntilNewLine)
             );
             let _ = out.flush();
@@ -388,7 +409,7 @@ impl EditorIo for TerminalIo {
             // ブラケットペーストはそのまま文字列として追加する。
             if k == PASTE_KEY {
                 if let Some(text) = self.pop_paste() {
-                    buf.push_str(&String::from_utf8_lossy(&text));
+                    buf.extend_from_slice(&text);
                 }
                 continue;
             }
@@ -399,38 +420,39 @@ impl EditorIo for TerminalIo {
                 break;
             }
             if k == ctl(b'H') || k == 8 || k == 127 {
-                buf.pop();
+                pop_utf8_char(&mut buf);
                 continue;
             }
             let c = code(k);
             if c >= 0x20 {
-                if let Some(ch) = char::from_u32(c as u32) {
-                    buf.push(ch);
-                }
+                buf.push(c);
             }
         }
-        Some(buf)
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
     fn yesno(&mut self, prompt: &str) -> bool {
         let mut out = io::stdout();
         let _ = crossterm::execute!(out, Show);
-        let _ = crossterm::queue!(
-            out,
-            MoveTo(
-                0,
-                terminal::size().map_or(24, |(_, r)| r).saturating_sub(1) as u16
-            ),
-            Print(format!("{} (y or n)? ", prompt)),
-            Clear(ClearType::UntilNewLine)
-        );
-        let _ = out.flush();
-        let k = self.next_key();
-        // マウスで yes/no を確定しない。
-        if crate::keycode::is_mouse(k) {
-            return self.yesno(prompt);
+        let shown = display::sanitize_terminal(&format!("{} (y or n)? ", prompt));
+        loop {
+            let _ = crossterm::queue!(
+                out,
+                MoveTo(
+                    0,
+                    terminal::size().map_or(24, |(_, r)| r).saturating_sub(1) as u16
+                ),
+                Print(&shown),
+                Clear(ClearType::UntilNewLine)
+            );
+            let _ = out.flush();
+            let k = self.next_key();
+            // マウスで yes/no を確定しない (再帰すると連続イベントでスタック枯渇する)。
+            if crate::keycode::is_mouse(k) {
+                continue;
+            }
+            return matches!(code(k), b'y' | b'Y');
         }
-        matches!(code(k), b'y' | b'Y')
     }
 
     fn read_key(&mut self) -> Ckey {
@@ -458,10 +480,24 @@ impl EditorIo for TerminalIo {
 
     fn suspend_terminal(&mut self) {
         let _ = terminal::disable_raw_mode();
+        // 子プロセスへマウスレポート / ブラケットペーストの制御列が
+        // そのまま届かないように、エディタ側の拡張モードを一時的に解除する。
+        let _ = crossterm::execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            crossterm::cursor::Show
+        );
     }
 
     fn resume_terminal(&mut self) {
         let _ = terminal::enable_raw_mode();
+        let _ = crossterm::execute!(
+            io::stdout(),
+            EnableMouseCapture,
+            EnableBracketedPaste,
+            crossterm::cursor::Hide
+        );
     }
 
     fn take_paste(&mut self) -> Option<Vec<u8>> {
@@ -588,12 +624,17 @@ fn print_row<W: Write>(
 
 pub fn enable() -> io::Result<()> {
     terminal::enable_raw_mode()?;
-    // マウスキャプチャはホイール/ボタンイベントを受け取るために有効にする。
-    // 外すと端末がホイールをスクロールバックとして扱い、
-    // エディタ描画外のバッファが見えてしまう。
-    crossterm::execute!(io::stdout(), EnableMouseCapture)?;
-    // ブラケットペースト: 端末から貼られたテキストをまとめて受け取る。
-    crossterm::execute!(io::stdout(), EnableBracketedPaste)
+    // 途中で失敗しても raw mode に取り残さないように、以降は失敗時にロールバックする。
+    if let Err(e) = crossterm::execute!(io::stdout(), EnableMouseCapture) {
+        let _ = terminal::disable_raw_mode();
+        return Err(e);
+    }
+    if let Err(e) = crossterm::execute!(io::stdout(), EnableBracketedPaste) {
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
+        let _ = terminal::disable_raw_mode();
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn disable() -> io::Result<()> {
