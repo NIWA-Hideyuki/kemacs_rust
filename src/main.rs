@@ -184,8 +184,16 @@ fn main() {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| arg.clone());
-        // 新規ファイルでもファイル名はバッファに設定する (C 版の動作)
-        let data = kemacs::system::read_regular_file(path).unwrap_or_default();
+        // 新規ファイル (NotFound) だけはファイル名を設定する。読み込み拒否を
+        // 空バッファ扱いにすると、保存時に元ファイルを 0 バイトへ上書きする。
+        let (data, fname) = match kemacs::system::read_regular_file(path) {
+            Ok(data) => (data, Some(arg.clone())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Some(arg.clone())),
+            Err(e) => {
+                eprintln!("{}: {}", path.display(), e);
+                (Vec::new(), None)
+            }
+        };
         let (code, eol) = if data.is_empty() {
             forced_code.unwrap_or((ed.default_code, ed.default_eol))
         } else {
@@ -200,7 +208,7 @@ fn main() {
         {
             let b = &mut ed.buffers[bi];
             b.name = name.clone();
-            b.fname = Some(arg.clone());
+            b.fname = fname;
             // BINARY モードは読み込み前にも適用し、文字コード変換そのものを止める。
             if binary_mode {
                 b.mode |= MDBINARY;

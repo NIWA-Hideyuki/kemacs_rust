@@ -349,6 +349,12 @@ pub fn isearch(ed: &mut Editor, reverse: bool) -> Status {
     St::True
 }
 
+/// `^` による 1 件戻しは対話プロンプト中しか届かない。一括置換では
+/// バッファ全体のスナップショットを溜めても使われないため保持しない。
+fn keep_replace_snapshot(query: bool, replace_all: bool) -> bool {
+    query && !replace_all
+}
+
 pub fn replace_cmd(ed: &mut Editor, query: bool) -> Status {
     let prev = String::from_utf8_lossy(&ed.search_pattern).to_string();
     let Some(from) = ed.prompt_accept_esc("Replace string: ", Some(&prev)) else {
@@ -391,7 +397,10 @@ pub fn replace_cmd(ed: &mut Editor, query: bool) -> Status {
                     continue;
                 }
                 Some('q') | Some('Q') => break,
-                Some('!') => replace_all = true,
+                Some('!') => {
+                    replace_all = true;
+                    history.clear();
+                }
                 // C 版の 'u' (undo last) 相当。日本語版の `^` も受け付ける。
                 Some('^') | Some('u') | Some('U') => {
                     if let Some((snap, pos)) = history.pop() {
@@ -408,7 +417,9 @@ pub fn replace_cmd(ed: &mut Editor, query: bool) -> Status {
                 _ => {}
             }
         }
-        history.push((ed.buffer().snapshot(), m));
+        if keep_replace_snapshot(query, replace_all) {
+            history.push((ed.buffer().snapshot(), m));
+        }
         ed.buffer_mut().mark = Some(m);
         ed.buffer_mut().dot = e;
         ed.buffer_mut().replace_region(&rep);
@@ -1060,5 +1071,19 @@ pub fn dispatch(ed: &mut Editor, name: &str, f: bool, n: i32) -> Status {
             ed.mlwrite(format!("[Not ported: {}]", name));
             St::False
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_snapshot_only_for_interactive_undo() {
+        // `^` は対話プロンプト中しか届かない。一括置換では履歴を溜めない。
+        assert!(keep_replace_snapshot(true, false));
+        assert!(!keep_replace_snapshot(false, false));
+        assert!(!keep_replace_snapshot(true, true));
+        assert!(!keep_replace_snapshot(false, true));
     }
 }

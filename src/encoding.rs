@@ -357,9 +357,38 @@ fn jis_escapes(mut bytes: Vec<u8>, code: Code) -> Vec<u8> {
         bytes = replace_escape(&bytes, b"\x1b$B", b"\x1b$@");
     }
     if code.jis_romaji() {
-        bytes = replace_escape(&bytes, b"\x1b(B", b"\x1b(J");
+        bytes = romaji_escapes(&bytes);
     }
     bytes
+}
+
+/// `ESC ( B` の ASCII 区間を `ESC ( J` へ替える。ただし 0x5C / 0x7E を含む
+/// 区間は ASCII のまま残す。ローマ字集合では这两バイトが ¥ / ‾ として復号
+/// され、\ と ~ の往復が壊れるため (¥ / ‾ 自体は iconv が ESC ( J で出すので
+/// そのまま保たれる)。
+fn romaji_escapes(bytes: &[u8]) -> Vec<u8> {
+    const ASCII_ESC: &[u8] = b"\x1b(B";
+    const ROMAJI_ESC: &[u8] = b"\x1b(J";
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(ASCII_ESC) {
+            let start = i + ASCII_ESC.len();
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != 0x1b {
+                end += 1;
+            }
+            let run = &bytes[start..end];
+            let keep_ascii = run.iter().any(|&b| b == 0x5c || b == 0x7e);
+            out.extend_from_slice(if keep_ascii { ASCII_ESC } else { ROMAJI_ESC });
+            out.extend_from_slice(run);
+            i = end;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// `from_utf8()` のエスケープを元の Unicode 文字へ戻す。
@@ -492,6 +521,23 @@ mod tests {
         assert_eq!(Code::parse("UJIS"), (Code::Ujis, Eol::Lf));
         assert_eq!(Code::parse("SJIS"), (Code::Sjis, Eol::Lf));
         assert_eq!(Code::detect("日本語".as_bytes()), Code::Utf8);
+    }
+
+    #[test]
+    fn jis_romaji_backslash_and_tilde_roundtrip() {
+        // ESC ( J では 0x5C / 0x7E が ¥ / ‾ と復号されるため、
+        // ローマ字モードへ書き換えると \ と ~ が失われる。
+        let src = "日本語 C:\\tmp ~user ¥ ‾";
+        for code in [Code::Jis, Code::JisOldRomaji] {
+            let enc = from_utf8(src.as_bytes(), code);
+            assert_eq!(
+                to_utf8(&enc, code),
+                src.as_bytes(),
+                "{:?}: {:02x?}",
+                code,
+                enc
+            );
+        }
     }
 
     #[test]

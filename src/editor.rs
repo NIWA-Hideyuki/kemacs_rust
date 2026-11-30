@@ -555,9 +555,16 @@ impl Editor {
         for b in &mut self.buffers {
             let orig = b.original_bytes.clone();
             let (code, eol) = (b.code, b.eol);
+            // load_encoded は dot/mark を先頭へ戻す。起動オプション (-g / -s) が
+            // 指定した位置を壊さないよう退避してから復元する。
+            let dot = b.dot;
+            let mark = b.mark;
             b.set_key(key.as_bytes());
             if let Some(bytes) = orig {
                 b.load_encoded(&bytes, code, eol);
+                b.dot = dot;
+                b.mark = mark;
+                b.clamp_dot();
             }
         }
     }
@@ -886,5 +893,27 @@ mod editor_tests {
         e.run_startup_actions();
         assert_eq!(e.buffer().crypt, CryptKind::Classic);
         assert_eq!(e.buffer().text(), plain);
+    }
+
+    #[test]
+    fn startup_crypt_key_preserves_cursor_position() {
+        use crate::crypt::Cipher;
+        let mut e = Editor::new(Box::new(crate::input::ScriptedIo::new()), 24, 80);
+        let plain = b"l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7".to_vec();
+        let mut enc = plain.clone();
+        let key = Cipher::prepare_key(b"pass");
+        Cipher::from_key(&key).crypt(&mut enc);
+        e.buffer_mut()
+            .load_encoded(&enc, Code::Utf8, crate::encoding::Eol::Lf);
+        let pos = crate::buffer::Pos::new(3, 1);
+        e.buffer_mut().dot = pos;
+        e.buffer_mut().mark = Some(pos);
+        e.startup_actions
+            .push(StartupAction::CryptKey("pass".to_string()));
+        e.run_startup_actions();
+        assert_eq!(e.buffer().text(), plain);
+        // -k はファイルを読み直すが、利用者が指定したカーソル位置は維持する。
+        assert_eq!(e.buffer().dot, pos);
+        assert_eq!(e.buffer().mark, Some(pos));
     }
 }
